@@ -1,0 +1,459 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AirAware - hourly PM2.5 forecasting for Indian cities. No VPC, no NAT gateway.
+  S3 is the source of truth; RDS holds daily actuals and is stopped between loads;
+  a SageMaker built-in XGBoost job retrains every 14 days behind a promotion gate.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Where forecast alerts and retrain reports are sent
+  OpenAQKeyParamName:
+    Type: String
+    Default: /airaware/openaq_api_key
+    Description: SSM parameter holding your OpenAQ API key (create it before deploying)
+  XGBoostImageUri:
+    Type: String
+    Description: Region-specific URI of the SageMaker built-in XGBoost image (see README)
+  TrainingInstanceType:
+    Type: String
+    Default: ml.m5.large
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+  DbEngineVersion:
+    Type: String
+    Default: "17.9"
+    Description: Exact PostgreSQL version. If RDS rejects it, pick a current one (RDS console > Create database).
+  DbParameterFamily:
+    Type: String
+    Default: postgres17
+    Description: Must match the major version of DbEngineVersion
+  DbAllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: >
+      Lambdas outside a VPC have no fixed IP, so this must stay open for the daily load.
+      Protection is SSL-only + a long generated password in Secrets Manager.
+  AlertPm25Threshold:
+    Type: Number
+    Default: 120
+    Description: City-average forecast PM2.5 (ug/m3) that triggers an alert
+  MinImprovement:
+    Type: Number
+    Default: 0.01
+    Description: A retrained model must beat the live model's MAE by this fraction to be promoted
+
+Globals:
+  Function:
+    Environment:
+      Variables:
+        AIRAWARE_BUCKET: !Ref DataBucket
+        SNS_TOPIC_ARN: !Ref AlertTopic
+        OPENAQ_API_KEY_PARAM: !Ref OpenAQKeyParamName
+        ALERT_PM25_THRESHOLD: !Ref AlertPm25Threshold
+        MIN_IMPROVEMENT: !Ref MinImprovement
+        TRANSFORM_FUNCTION: !Sub "${AWS::StackName}-transform"
+        INFERENCE_FUNCTION: !Sub "${AWS::StackName}-inference"
+        LOADER_FUNCTION: !Sub "${AWS::StackName}-db-loader"
+        DB_INSTANCE_ID: !Sub "${AWS::StackName}-db"
+
+Resources:
+  # ------------------------------------------------------------------ storage
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-raw
+            Status: Enabled
+            Prefix: raw/
+            ExpirationInDays: 90
+          - Id: expire-quarantine
+            Status: Enabled
+            Prefix: quarantine/
+            ExpirationInDays: 60
+          - Id: expire-training-files
+            Status: Enabled
+            Prefix: training/
+            ExpirationInDays: 90
+          - Id: expire-sagemaker-output
+            Status: Enabled
+            Prefix: sagemaker-output/
+            ExpirationInDays: 90
+          - Id: cleanup-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # ----------------------------------------------------------------- database
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: AirAware Postgres (public endpoint, SSL only)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref DbAllowedCidr
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Force SSL
+      Family: !Ref DbParameterFamily
+      Parameters:
+        rds.force_ssl: "1"
+
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${AWS::StackName}-db"
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: airaware
+      MasterUsername: airaware_admin
+      ManageMasterUserPassword: true
+      PubliclyAccessible: true
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+      DBParameterGroupName: !Ref DbParameterGroup
+      VPCSecurityGroups:
+        - !GetAtt DbSecurityGroup.GroupId
+
+  # --------------------------------------------------------------- log groups
+  IngestLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-ingest"
+      RetentionInDays: 7
+  TransformLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-transform"
+      RetentionInDays: 7
+  InferenceLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-inference"
+      RetentionInDays: 7
+  DbStartLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-db-start"
+      RetentionInDays: 7
+  DbLoaderLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-db-loader"
+      RetentionInDays: 7
+  TrainLauncherLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-train-launcher"
+      RetentionInDays: 7
+  EvaluatorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-evaluator"
+      RetentionInDays: 7
+
+  # ------------------------------------------------------------ hourly path
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ingest"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.ingest.handler"]
+      Timeout: 600
+      MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref IngestLogs
+      EventInvokeConfig:
+        MaximumRetryAttempts: 1
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DataBucket
+        - Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OpenAQKeyParamName}"
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-transform"
+      Events:
+        Hourly:
+          Type: Schedule
+          Properties:
+            Schedule: cron(10 * * * ? *)   # 10 minutes past: gives OpenAQ time to publish the hour
+
+  TransformFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-transform"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.transform.handler"]
+      Timeout: 300
+      MemorySize: 1024
+      LoggingConfig:
+        LogGroup: !Ref TransformLogs
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DataBucket
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-inference"
+
+  InferenceFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-inference"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.inference.handler"]
+      Timeout: 300
+      MemorySize: 2048
+      LoggingConfig:
+        LogGroup: !Ref InferenceLogs
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DataBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+
+  # ------------------------------------------------------------- daily DB path
+  DbStartFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-db-start"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.db_start.handler"]
+      Timeout: 60
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref DbStartLogs
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rds:DescribeDBInstances
+                - rds:StartDBInstance
+              Resource: !Sub "arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${AWS::StackName}-db"
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-db-loader"
+      Events:
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 19 * * ? *)   # 19:00 UTC = 00:30 IST
+
+  DbLoaderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-db-loader"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.db_loader.handler"]
+      Timeout: 900
+      MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref DbLoaderLogs
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Db.Endpoint.Address
+          DB_NAME: airaware
+          DB_SECRET_ARN: !GetAtt Db.MasterUserSecret.SecretArn
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DataBucket
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !GetAtt Db.MasterUserSecret.SecretArn
+            - Effect: Allow
+              Action: rds:StopDBInstance
+              Resource: !Sub "arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${AWS::StackName}-db"
+      Events:
+        DbStarted:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: ["aws.rds"]
+              detail-type: ["RDS DB Instance Event"]
+              detail:
+                EventID: ["RDS-EVENT-0088"]   # "DB instance started" - confirm under RDS > Events
+                SourceIdentifier:
+                  - !Sub "${AWS::StackName}-db"
+
+  # ------------------------------------------------------- 14-day retraining
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: airaware-training
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataBucket.Arn
+                  - !Sub "${DataBucket.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                Resource: "*"
+
+  TrainLauncherFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-train-launcher"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.train_launcher.handler"]
+      Timeout: 900
+      MemorySize: 4096
+      LoggingConfig:
+        LogGroup: !Ref TrainLauncherLogs
+      Environment:
+        Variables:
+          SAGEMAKER_ROLE_ARN: !GetAtt SageMakerRole.Arn
+          XGBOOST_IMAGE_URI: !Ref XGBoostImageUri
+          TRAINING_INSTANCE_TYPE: !Ref TrainingInstanceType
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DataBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:CreateTrainingJob
+                - sagemaker:AddTags
+              Resource: !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/airaware-*"
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SageMakerRole.Arn
+      Events:
+        Every14Days:
+          Type: Schedule
+          Properties:
+            Schedule: rate(14 days)
+
+  EvaluatorFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: airaware-v1
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-evaluator"
+      PackageType: Image
+      ImageConfig:
+        Command: ["handlers.evaluator.handler"]
+      Timeout: 300
+      MemorySize: 2048
+      LoggingConfig:
+        LogGroup: !Ref EvaluatorLogs
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DataBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+      Events:
+        TrainingFinished:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: ["aws.sagemaker"]
+              detail-type: ["SageMaker Training Job State Change"]
+              detail:
+                TrainingJobStatus: ["Completed", "Failed", "Stopped"]
+                TrainingJobName:
+                  - prefix: "airaware-"
+
+Outputs:
+  BucketName:
+    Value: !Ref DataBucket
+  DbEndpoint:
+    Value: !GetAtt Db.Endpoint.Address
+  DbSecretArn:
+    Value: !GetAtt Db.MasterUserSecret.SecretArn
+  TrainLauncherFunction:
+    Value: !Ref TrainLauncherFunction

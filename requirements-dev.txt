@@ -1,0 +1,9 @@
+-r requirements.txt
+boto3
+pytest
+moto[s3]
+optuna
+shap
+matplotlib
+scikit-learn
+cfn-lint

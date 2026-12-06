@@ -1,0 +1,11 @@
+# One image for every Lambda (pandas + pyarrow + xgboost + psycopg); template.yaml picks the
+# handler per function with ImageConfig.Command.
+FROM public.ecr.aws/lambda/python:3.12
+
+COPY requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
+
+COPY src/ ${LAMBDA_TASK_ROOT}/
+COPY sql/ ${LAMBDA_TASK_ROOT}/sql/
+
+CMD ["handlers.ingest.handler"]
