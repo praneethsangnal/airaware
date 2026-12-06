@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "airaware"
+resolve_s3 = true
+s3_prefix = "airaware"
+region = "ap-south-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "AlertEmail=\"behonestmath@gmail.com\" OpenAQKeyParamName=\"de1575315096ff18a7b8156ed9ea1c8b02efd70f444af79782f2e382fc624620\" XGBoostImageUri=\"720646828776.dkr.ecr.ap-south-1.amazonaws.com/sagemaker-xgboost:1.7-1\" TrainingInstanceType=\"ml.m5.large\" DbInstanceClass=\"db.t4g.micro\" DbEngineVersion=\"17.9\" DbParameterFamily=\"postgres17\" DbAllowedCidr=\"0.0.0.0/0\" AlertPm25Threshold=\"120\" MinImprovement=\"0.01\""
+image_repositories = ["IngestFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/ingestfunction3c3588cfrepo", "TransformFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/transformfunction627fc5f1repo", "InferenceFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/inferencefunction7c73919drepo", "DbStartFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/dbstartfunction65390cddrepo", "DbLoaderFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/dbloaderfunction91d2b0ccrepo", "TrainLauncherFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/trainlauncherfunctioned425d45repo", "EvaluatorFunction=405449670445.dkr.ecr.ap-south-1.amazonaws.com/airaware72e635b2/evaluatorfunctiona48ea7c4repo"]
+
+[default.global.parameters]
+region = "ap-south-1"

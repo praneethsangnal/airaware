@@ -388,7 +388,7 @@ Resources:
       ImageConfig:
         Command: ["handlers.train_launcher.handler"]
       Timeout: 900
-      MemorySize: 4096
+      MemorySize: 3008
       LoggingConfig:
         LogGroup: !Ref TrainLauncherLogs
       Environment:
